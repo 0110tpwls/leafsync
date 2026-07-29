@@ -98,17 +98,32 @@ export class CdpCapture extends EventEmitter {
  * received) with the raw payload string, regardless of whether it parsed. Use
  * it to diagnose protocol/format mismatches (`pull --debug-frames`).
  */
+/**
+ * CDP delivers text-frame payloadData as the raw UTF-8 bytes widened one byte
+ * per char (Latin-1 view), so any non-ASCII char arrives mojibaked ("—" ->
+ * "â\x80\x94"). Re-decode byte-shaped strings as UTF-8. Strings with chars
+ * > 0xFF are already proper text (not byte-shaped) and pass through, as does
+ * anything whose re-decode doesn't round-trip (U+FFFD would mean we guessed
+ * wrong — keep the original rather than corrupt it).
+ */
+function fixCdpPayload(p) {
+  if (typeof p !== "string" || !/[\x80-\xff]/.test(p)) return p;
+  for (let i = 0; i < p.length; i++) if (p.charCodeAt(i) > 0xff) return p;
+  const decoded = Buffer.from(p, "latin1").toString("utf8");
+  return decoded.includes("�") ? p : decoded;
+}
+
 export async function attachCapture(context, page, opts = {}) {
   const cap = new CdpCapture();
   const cdp = await context.newCDPSession(page);
   await cdp.send("Network.enable");
   cdp.on("Network.webSocketFrameSent", (e) => {
-    const p = e.response && e.response.payloadData;
+    const p = fixCdpPayload(e.response && e.response.payloadData);
     if (opts.onRaw) opts.onRaw("sent", p);
     cap._onSent(p);
   });
   cdp.on("Network.webSocketFrameReceived", (e) => {
-    const p = e.response && e.response.payloadData;
+    const p = fixCdpPayload(e.response && e.response.payloadData);
     if (opts.onRaw) opts.onRaw("recv", p);
     cap._onReceived(p);
   });

@@ -4,9 +4,27 @@
 // into the doc text (lines joined by "\n"). These helpers are stdlib-only and
 // unit-tested (test/run.js).
 
+/**
+ * Overleaf's real-time server encodes doc lines for legacy (non-historyOT)
+ * socket.io clients by widening the text's UTF-8 bytes one-per-char (the web
+ * client decodes this itself). joinDoc acks fetched the "classic" way — which
+ * is the only variant that returns comment ranges on www — therefore arrive
+ * byte-widened: "—" (U+2014) shows up as "â". Undo it here.
+ * Strings with any char > 0xFF are already proper text and pass through, as
+ * does anything whose bytes aren't valid UTF-8 (the round-trip guard) — e.g.
+ * historyOT acks, which arrive raw.
+ */
+function decodeWidenedUtf8(s) {
+  if (!/[\x80-\xff]/.test(s)) return s;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0xff) return s;
+  const decoded = Buffer.from(s, "latin1").toString("utf8");
+  return decoded.includes("�") ? s : decoded;
+}
+
 /** Join Overleaf's line array into the full document text. */
 export function docText(lines) {
-  return Array.isArray(lines) ? lines.join("\n") : String(lines ?? "");
+  const raw = Array.isArray(lines) ? lines.join("\n") : String(lines ?? "");
+  return decodeWidenedUtf8(raw);
 }
 
 /**
