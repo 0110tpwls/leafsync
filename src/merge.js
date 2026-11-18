@@ -17,8 +17,21 @@ const MAX_LINES = 6000; // beyond this the O(n*m) LCS table gets heavy -> whole-
 
 function splitLines(s) {
   // strip a single trailing newline so a doc that only differs by it doesn't
-  // look like a changed last line; re-joining never re-adds it.
+  // look like a changed last line. merge3 tracks that newline separately (see
+  // mergeEol) and re-appends it — it must never be silently dropped.
   return String(s == null ? "" : s).replace(/\n$/, "").split("\n");
+}
+
+const endsNl = (s) => typeof s === "string" && s.endsWith("\n");
+
+/**
+ * 3-way merge of the "file ends with a newline" bit. Whichever side changed it
+ * vs base wins; if neither did, base's value stands. (A boolean can't conflict:
+ * if both sides changed it, they changed it to the same value.)
+ */
+export function mergeEol(baseText, localText, incomingText) {
+  const b = endsNl(baseText), l = endsNl(localText), i = endsNl(incomingText);
+  return l !== b ? l : i;
 }
 
 function eq(a, b) {
@@ -27,8 +40,8 @@ function eq(a, b) {
   return true;
 }
 
-/** LCS of two line arrays -> list of [i,j] matched index pairs (increasing in both). */
-function lcsPairs(a, b) {
+/** LCS of two string arrays -> list of [i,j] matched index pairs (increasing in both). */
+export function lcsPairs(a, b) {
   const n = a.length, m = b.length;
   const dp = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) {
@@ -53,7 +66,7 @@ function lcsPairs(a, b) {
  * Matched (unchanged) lines are the gaps between hunks. A pure insertion is a
  * zero-width hunk (baseLo === baseHi).
  */
-function diffHunks(base, side) {
+export function diffHunks(base, side) {
   const pairs = lcsPairs(base, side);
   const hunks = [];
   let pb = 0, ps = 0;
@@ -110,6 +123,30 @@ export function unifiedDiff(aText, bText, { aLabel = "a", bLabel = "b", context 
 }
 
 /**
+ * Conflict markers WITHOUT a merge base (the file was never synced both ways):
+ * shared lines stay as-is and every region where local and incoming differ is
+ * wrapped in <<<<<<< / ======= / >>>>>>>, so `resolve` → edit has something
+ * readable to work with instead of two whole copies.
+ */
+export function twoWayMarkers(localText, incomingText, opts = {}) {
+  const localLabel = opts.localLabel || "LOCAL (yours)";
+  const incomingLabel = opts.incomingLabel || "OVERLEAF (theirs)";
+  const a = splitLines(localText), b = splitLines(incomingText);
+  if (a.length * b.length > MAX_LINES * MAX_LINES) {
+    return [MARK_START + " " + localLabel, ...a, MARK_MID, ...b, MARK_END + " " + incomingLabel].join("\n") + "\n";
+  }
+  const out = [];
+  let i = 0;
+  for (const h of diffHunks(a, b)) {
+    out.push(...a.slice(i, h.baseLo));
+    out.push(MARK_START + " " + localLabel, ...a.slice(h.baseLo, h.baseHi), MARK_MID, ...h.repl, MARK_END + " " + incomingLabel);
+    i = h.baseHi;
+  }
+  out.push(...a.slice(i));
+  return out.join("\n") + "\n";
+}
+
+/**
  * 3-way merge. Returns { clean, text, conflicts:[{local,incoming}] }.
  * Auto-merges regions only ONE side changed (even if the two sides' edits are on
  * different lines), and emits git-style markers only where the two sides changed
@@ -119,14 +156,19 @@ export function merge3(baseText, localText, incomingText, opts = {}) {
   const localLabel = opts.localLabel || "LOCAL (yours)";
   const incomingLabel = opts.incomingLabel || "OVERLEAF (theirs)";
   const base = splitLines(baseText), local = splitLines(localText), incoming = splitLines(incomingText);
+  // splitLines dropped the EOF newline from all three; merge that bit on its own
+  // and put it back on EVERY return path (the field bug: a clean auto-merge of
+  // main.tex lost the "\n" after \end{document}).
+  const eol = mergeEol(baseText, localText, incomingText) ? "\n" : "";
+  const fin = (lines) => lines.join("\n") + eol;
 
-  if (eq(local, incoming)) return { clean: true, text: local.join("\n"), conflicts: [] };
-  if (eq(base, local)) return { clean: true, text: incoming.join("\n"), conflicts: [] };
-  if (eq(base, incoming)) return { clean: true, text: local.join("\n"), conflicts: [] };
+  if (eq(local, incoming)) return { clean: true, text: fin(local), conflicts: [] };
+  if (eq(base, local)) return { clean: true, text: fin(incoming), conflicts: [] };
+  if (eq(base, incoming)) return { clean: true, text: fin(local), conflicts: [] };
   if (base.length + local.length > MAX_LINES * 2 || base.length + incoming.length > MAX_LINES * 2) {
     return {
       clean: false,
-      text: [MARK_START + " " + localLabel, ...local, MARK_MID, ...incoming, MARK_END + " " + incomingLabel].join("\n"),
+      text: fin([MARK_START + " " + localLabel, ...local, MARK_MID, ...incoming, MARK_END + " " + incomingLabel]),
       conflicts: [{ local, incoming }],
     };
   }
@@ -184,5 +226,5 @@ export function merge3(baseText, localText, incomingText, opts = {}) {
     i = hi; p = cp; q = cq;
   }
 
-  return { clean, text: out.join("\n"), conflicts };
+  return { clean, text: fin(out), conflicts };
 }

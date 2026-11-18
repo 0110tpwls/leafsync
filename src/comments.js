@@ -5,7 +5,7 @@
 // writeReport() persists it. This is the headline "see Overleaf comments
 // locally" feature; comments are READ-ONLY here (surfaced, never posted back).
 
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { docText, offsetToLineCol, sliceAt } from "./ot.js";
 
@@ -35,23 +35,44 @@ export function extractComments(ranges) {
 
 /**
  * Build the report.
- * @param docs   [{ path, lines?|text?, ranges }]
+ * @param docs    [{ path, lines?|text?, ranges }]
  * @param threads { [threadId]: { messages:[{user,content,timestamp}], resolved, resolved_at } }
- * @returns { entries: [...], markdown: string }
+ *                or null when the threads endpoint couldn't be read this run
+ * @param opts.prev        the previous report's entries (comments.json)
+ * @param opts.incomplete  paths whose comment ranges could NOT be fetched this run:
+ *                         their previous entries are carried over instead of being
+ *                         silently dropped (field bug: a pull saved 15 of 70 threads)
+ * @returns { entries, markdown, incomplete, threadsOk }
  */
-export function buildReport(docs, threads = {}) {
+export function buildReport(docs, threads = {}, { prev = [], incomplete = [] } = {}) {
+  const threadsOk = threads != null;
+  const missing = new Set(incomplete);
+  const prevByThread = new Map((prev || []).map((e) => [e.threadId, e]));
   const entries = [];
   for (const doc of docs || []) {
+    if (missing.has(doc.path)) continue; // carried over below
     const text = doc.text != null ? doc.text : docText(doc.lines);
     for (const c of extractComments(doc.ranges)) {
       const { line, col } = offsetToLineCol(text, c.offset);
       const quoted = c.quoted || sliceAt(text, c.offset, c.length);
-      const thread = threads[c.threadId] || {};
-      const messages = (thread.messages || []).map((m) => ({
-        author: authorOf(m),
-        content: (m.content || "").trim(),
-        timestamp: m.timestamp || m.created_at || null,
-      }));
+      const thread = threadsOk ? threads[c.threadId] : null;
+      const before = prevByThread.get(c.threadId);
+      let messages, resolved;
+      if (thread) {
+        messages = (thread.messages || []).map((m) => ({
+          author: authorOf(m),
+          content: (m.content || "").trim(),
+          timestamp: m.timestamp || m.created_at || null,
+        }));
+        resolved = !!(thread.resolved || thread.resolved_at);
+      } else if (before) {
+        // threads endpoint down (or this thread missing from it): keep what we knew
+        messages = before.messages || [];
+        resolved = !!before.resolved;
+      } else {
+        messages = [];
+        resolved = false;
+      }
       entries.push({
         file: doc.path,
         line,
@@ -59,15 +80,17 @@ export function buildReport(docs, threads = {}) {
         threadId: c.threadId,
         quoted,
         charRange: [c.offset, c.offset + c.length],
-        resolved: !!(thread.resolved || thread.resolved_at),
+        resolved,
         messages,
       });
     }
   }
+  for (const e of prev || []) if (missing.has(e.file)) entries.push({ ...e, carriedOver: true });
   entries.sort((a, b) =>
     a.file === b.file ? a.line - b.line : a.file < b.file ? -1 : 1
   );
-  return { entries, markdown: renderMarkdown(entries) };
+  const inc = [...missing].sort();
+  return { entries, markdown: renderMarkdown(entries, { incomplete: inc, threadsOk }), incomplete: inc, threadsOk };
 }
 
 function authorOf(m) {
@@ -76,12 +99,24 @@ function authorOf(m) {
   return name || u.name || u.email || "unknown";
 }
 
-function renderMarkdown(entries) {
+function renderMarkdown(entries, { incomplete = [], threadsOk = true } = {}) {
   const open = entries.filter((e) => !e.resolved);
   const resolved = entries.filter((e) => e.resolved);
   const lines = [];
   lines.push("# Overleaf comments");
   lines.push("");
+  if (incomplete.length) {
+    lines.push(
+      `> ⚠ **Incomplete:** comment ranges could not be fetched for ${incomplete.length} file(s) ` +
+        `this run (${incomplete.slice(0, 8).join(", ")}${incomplete.length > 8 ? ", …" : ""}). ` +
+        "Their comments below are carried over from the previous report. Run `leafsync comments` to retry."
+    );
+    lines.push("");
+  }
+  if (!threadsOk) {
+    lines.push("> ⚠ The threads endpoint could not be read; messages are from the previous report.");
+    lines.push("");
+  }
   lines.push(
     `${entries.length} comment${entries.length === 1 ? "" : "s"} — ` +
       `${open.length} open, ${resolved.length} resolved. ` +
@@ -118,7 +153,12 @@ function formatTs(ts) {
   return new Date(n).toISOString().replace("T", " ").slice(0, 16);
 }
 
-/** Persist the report next to the project's .overleaf/ state dir. */
+/**
+ * Persist the report next to the project's .overleaf/ state dir. Also writes
+ * comments.meta.json ({ complete, incompleteFiles, threadsOk, count, generatedAt })
+ * so scripts can tell a partial snapshot from a real one; comments.json keeps its
+ * plain-array shape.
+ */
 export async function writeReport(stateDir, report) {
   await writeFile(
     path.join(stateDir, "comments.json"),
@@ -126,4 +166,35 @@ export async function writeReport(stateDir, report) {
     "utf8"
   );
   await writeFile(path.join(stateDir, "COMMENTS.md"), report.markdown, "utf8");
+  const incompleteFiles = report.incomplete || [];
+  const threadsOk = report.threadsOk !== false;
+  await writeFile(
+    path.join(stateDir, "comments.meta.json"),
+    JSON.stringify({
+      complete: incompleteFiles.length === 0 && threadsOk,
+      incompleteFiles,
+      threadsOk,
+      count: report.entries.length,
+      generatedAt: new Date().toISOString(),
+    }, null, 2) + "\n",
+    "utf8"
+  );
+}
+
+/** The previous report's entries (comments.json), or [] if there is none. */
+export async function readPrevReport(stateDir) {
+  try {
+    const j = JSON.parse(await readFile(path.join(stateDir, "comments.json"), "utf8"));
+    return Array.isArray(j) ? j : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Build from fresh data + carry-over for what couldn't be fetched, then write. */
+export async function writeReportSafe(stateDir, docs, threads, { incomplete = [] } = {}) {
+  const prev = await readPrevReport(stateDir);
+  const report = buildReport(docs, threads, { prev, incomplete });
+  await writeReport(stateDir, report);
+  return report;
 }

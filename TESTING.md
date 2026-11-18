@@ -142,10 +142,13 @@ for edits + `git status`/`git diff` on the mirror.
 - **What:** simultaneous edits to the *same file* never silently clobber.
 - **How:** stop `watch`. Edit `methods.tex` locally AND differently on the web.
   Run `node $CLI pull`.
-- **Look for:** the file is reported a **conflict**; your local copy is kept and
-  Overleaf's lands as `methods.tex.overleaf-incoming`; nothing is lost.
-  `--force` should instead take Overleaf's copy wholesale. **Red flag:** local
-  edits overwritten with no `.overleaf-incoming` and no conflict message.
+- **Look for:** edits to *different* lines auto-merge (and the file still ends with
+  its newline — `tail -c1 methods.tex | xxd`); edits to the *same* line are reported
+  as a **conflict**: your local copy stays live, `.overleaf/CONFLICTS.md` shows the
+  markers, `.overleaf/conflicts.json` lists the file, and `leafsync resolve` offers
+  ours/theirs/edit. `--force` should instead take Overleaf's copy wholesale.
+  **Red flag:** local edits overwritten with no conflict, a warning that says "run
+  resolve" while `resolve` finds nothing, or a lost EOF newline.
 
 ## 11. Loop safety
 

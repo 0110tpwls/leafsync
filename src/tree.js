@@ -14,15 +14,22 @@ export async function getCsrf(page) {
   });
 }
 
+// Every in-page fetch carries a timeout: page.evaluate itself never times out, so
+// one stalled request used to hang a whole `pull` (field bug: 8+ min, no output).
+const API_TIMEOUT_MS = 30_000;
+const UPLOAD_TIMEOUT_MS = 120_000;
+const DOWNLOAD_TIMEOUT_MS = 60_000;
+
 async function api(page, base, csrf, method, path, body) {
   return page.evaluate(
-    async ({ base, csrf, method, path, body }) => {
+    async ({ base, csrf, method, path, body, ms }) => {
       try {
         const r = await fetch(base + path, {
           method,
           credentials: "include",
           headers: { "Content-Type": "application/json", "X-Csrf-Token": csrf },
           body: body ? JSON.stringify(body) : undefined,
+          signal: AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined,
         });
         let data = null;
         const t = await r.text();
@@ -32,8 +39,31 @@ async function api(page, base, csrf, method, path, body) {
         return { ok: false, status: 0, error: String((e && e.message) || e) };
       }
     },
-    { base, csrf, method, path, body }
+    { base, csrf, method, path, body, ms: API_TIMEOUT_MS }
   );
+}
+
+/**
+ * Comment thread messages (author/text/resolved) from the threads endpoint.
+ * Returns null — not {} — when it can't be read, so the report can keep the
+ * previous messages instead of blanking every thread.
+ */
+export async function fetchThreads(page, base, pid, { timeoutMs = API_TIMEOUT_MS } = {}) {
+  return page
+    .evaluate(
+      async ({ url, ms }) => {
+        try {
+          const r = await fetch(url, { credentials: "include", signal: AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined });
+          if (!r.ok) return null;
+          const j = await r.json();
+          return j && typeof j === "object" ? j : null;
+        } catch {
+          return null;
+        }
+      },
+      { url: `${base}/project/${pid}/threads`, ms: timeoutMs }
+    )
+    .catch(() => null);
 }
 
 /**
@@ -145,21 +175,24 @@ export async function renameEntity(page, base, pid, csrf, type, id, name) {
  */
 export async function uploadFile(page, base, pid, csrf, name, parentFolderId, b64) {
   const r = await page.evaluate(
-    async ({ base, pid, csrf, name, parentFolderId, b64 }) => {
+    async ({ base, pid, csrf, name, parentFolderId, b64, ms }) => {
       try {
         const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         const fd = new FormData();
         fd.append("name", name);
         fd.append("qqfile", new Blob([bytes]), name);
         const url = `${base}/project/${pid}/upload?folder_id=${parentFolderId}&qqfilename=${encodeURIComponent(name)}`;
-        const resp = await fetch(url, { method: "POST", credentials: "include", headers: { "X-Csrf-Token": csrf }, body: fd });
+        const resp = await fetch(url, {
+          method: "POST", credentials: "include", headers: { "X-Csrf-Token": csrf }, body: fd,
+          signal: AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined,
+        });
         let d = null; const t = await resp.text(); try { d = JSON.parse(t); } catch { /* */ }
         return { ok: resp.ok && d && d.success, status: resp.status, id: d && d.entity_id, hash: d && d.hash };
       } catch (e) {
         return { ok: false, status: 0, error: String((e && e.message) || e) };
       }
     },
-    { base, pid, csrf, name, parentFolderId, b64 }
+    { base, pid, csrf, name, parentFolderId, b64, ms: UPLOAD_TIMEOUT_MS }
   );
   if (!r.ok || !r.id) throw new Error(`upload ${name}: HTTP ${r.status}${r.error ? " " + r.error : ""}`);
   return { id: r.id, hash: r.hash };
@@ -168,9 +201,12 @@ export async function uploadFile(page, base, pid, csrf, name, parentFolderId, b6
 /** Download a binary file's bytes via /file/{id}. Returns base64, or null. */
 export async function downloadFileB64(page, base, pid, fileId) {
   return page.evaluate(
-    async ({ base, pid, fileId }) => {
+    async ({ base, pid, fileId, ms }) => {
       try {
-        const r = await fetch(`${base}/project/${pid}/file/${fileId}`, { credentials: "include" });
+        const r = await fetch(`${base}/project/${pid}/file/${fileId}`, {
+          credentials: "include",
+          signal: AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined,
+        });
         if (!r.ok) return null;
         const bytes = new Uint8Array(await r.arrayBuffer());
         let bin = "";
@@ -181,6 +217,6 @@ export async function downloadFileB64(page, base, pid, fileId) {
         return null;
       }
     },
-    { base, pid, fileId }
+    { base, pid, fileId, ms: DOWNLOAD_TIMEOUT_MS }
   );
 }

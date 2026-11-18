@@ -14,16 +14,12 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { spawnSync } from "node:child_process";
 import {
-  baseDir, conflictsDir, sha256, writeBaseContent, writeConflictReport, writeConflictFiles,
+  baseDir, conflictsDir, sha256, writeBaseContent, writeConflictReport, writeConflictFiles, readConflictRecords,
 } from "./reconcile.js";
 import { merge3 } from "./merge.js";
 
-export async function listConflicts(stateDir) {
-  try {
-    const j = JSON.parse(await readFile(path.join(stateDir, "conflicts.json"), "utf8"));
-    return Array.isArray(j) ? j : [];
-  } catch { return []; }
-}
+/** The open conflict set — same reader as reconcile/engine use. */
+export const listConflicts = readConflictRecords;
 
 /**
  * Apply one resolution. choice ∈ 'ours' | 'theirs' | 'merged'.
@@ -37,13 +33,18 @@ export async function resolveConflict(stateDir, mirrorDir, p, choice) {
   const live = path.join(mirrorDir, p);
   const markered = path.join(conflictsDir(stateDir), p);
   const theirsPath = markered + ".theirs";
-  const theirs = existsSync(theirsPath) ? await readFile(theirsPath) : null;
-  if (theirs == null) throw new Error(`missing Overleaf copy for ${p} (re-run \`pull\`)`);
+  // Older versions left Overleaf's copy as <file>.overleaf-incoming in the working
+  // tree instead of .overleaf/conflicts/; accept that too, and clean it up.
+  const legacy = live + ".overleaf-incoming";
+  const src = existsSync(theirsPath) ? theirsPath : existsSync(legacy) ? legacy : null;
+  if (src == null) throw new Error(`missing Overleaf copy for ${p} (re-run \`pull\`)`);
+  const theirs = await readFile(src);
 
   if (choice === "theirs") {
     await mkdir(path.dirname(live), { recursive: true });
     await writeFile(live, theirs);
   } else if (choice === "merged") {
+    if (!existsSync(markered)) throw new Error(`${p} is a binary conflict — choose ours or theirs`);
     const edited = await readFile(markered, "utf8");
     if (edited.includes("<<<<<<<") || edited.includes(">>>>>>>")) {
       throw new Error(`conflict markers still present — remove them in ${path.relative(path.dirname(stateDir), markered)} first`);
@@ -54,21 +55,31 @@ export async function resolveConflict(stateDir, mirrorDir, p, choice) {
   await writeBaseContent(stateDir, p, theirs); // base := the Overleaf version we resolved against
   await rm(markered, { force: true });
   await rm(theirsPath, { force: true });
+  await rm(legacy, { force: true });
   return { path: p, choice, baseHash: sha256(theirs) };
 }
 
-/** Resolve every open conflict the same way (non-interactive). */
+/**
+ * Resolve every open conflict the same way (non-interactive). A file that can't
+ * take that choice (e.g. `--merged` on a binary) stays open instead of aborting
+ * the rest half-way.
+ */
 export async function resolveAll(stateDir, mirrorDir, choice) {
   const conflicts = await listConflicts(stateDir);
   const patch = {};
-  const resolved = [];
+  const resolved = [], failed = [], remaining = [];
   for (const c of conflicts) {
-    const r = await resolveConflict(stateDir, mirrorDir, c.path, choice);
-    patch[c.path] = r.baseHash;
-    resolved.push(c.path);
+    try {
+      const r = await resolveConflict(stateDir, mirrorDir, c.path, choice);
+      patch[c.path] = r.baseHash;
+      resolved.push(c.path);
+    } catch (e) {
+      failed.push({ path: c.path, reason: e.message });
+      remaining.push(c);
+    }
   }
-  await writeConflictReport(stateDir, []);
-  return { resolved, patch };
+  await writeConflictReport(stateDir, remaining);
+  return { resolved, patch, failed };
 }
 
 /** Interactive per-file resolution (TTY only). */
@@ -81,7 +92,9 @@ export async function interactiveResolve(stateDir, mirrorDir, { editor } = {}) {
   const resolved = [], patch = {};
   try {
     for (const c of conflicts) {
-      const ans = (await ask(`\n${c.path}: keep (o)urs / take (t)heirs / (e)dit / (s)kip ? `)).trim().toLowerCase();
+      const note = c.emptyLocal ? " [local file is EMPTY — (t)heirs restores it]" : "";
+      const opts = c.kind === "binary" ? "keep (o)urs / take (t)heirs / (s)kip" : "keep (o)urs / take (t)heirs / (e)dit / (s)kip";
+      const ans = (await ask(`\n${c.path}${note}: ${opts} ? `)).trim().toLowerCase();
       const choose = async (ch) => { const r = await resolveConflict(stateDir, mirrorDir, c.path, ch); resolved.push(c.path); patch[c.path] = r.baseHash; };
       try {
         if (ans === "o" || ans === "ours") await choose("ours");

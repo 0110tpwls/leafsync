@@ -14,11 +14,36 @@
  * does anything whose bytes aren't valid UTF-8 (the round-trip guard) — e.g.
  * historyOT acks, which arrive raw.
  */
-function decodeWidenedUtf8(s) {
-  if (!/[\x80-\xff]/.test(s)) return s;
+export function decodeWidenedUtf8(s) {
+  if (typeof s !== "string" || !/[\x80-\xff]/.test(s)) return s;
   for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 0xff) return s;
   const decoded = Buffer.from(s, "latin1").toString("utf8");
   return decoded.includes("�") ? s : decoded;
+}
+
+/**
+ * `encodeRanges` widens the range TEXTS the same way as the doc lines: a
+ * comment's anchor `op.c` and a tracked change's `op.i`/`op.d`. (Offsets `op.p`
+ * are already in real characters.) Decode them too — otherwise a comment on "—"
+ * reads as 3 chars against 1 in the decoded text, so a full deletion looks like
+ * a partial one and the thread is never re-anchored. Returns a copy.
+ */
+export function decodeRanges(ranges) {
+  if (!ranges || typeof ranges !== "object") return ranges;
+  const out = { ...ranges };
+  if (Array.isArray(ranges.comments)) {
+    out.comments = ranges.comments.map((c) => (c && c.op && typeof c.op.c === "string" ? { ...c, op: { ...c.op, c: decodeWidenedUtf8(c.op.c) } } : c));
+  }
+  if (Array.isArray(ranges.changes)) {
+    out.changes = ranges.changes.map((ch) => {
+      if (!ch || !ch.op) return ch;
+      const op = { ...ch.op };
+      if (typeof op.i === "string") op.i = decodeWidenedUtf8(op.i);
+      if (typeof op.d === "string") op.d = decodeWidenedUtf8(op.d);
+      return { ...ch, op };
+    });
+  }
+  return out;
 }
 
 /** Join Overleaf's line array into the full document text. */

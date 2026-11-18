@@ -11,6 +11,7 @@
 
 import { EventEmitter } from "node:events";
 import { parseFrame, decodeApplyOtUpdate, decodeJoinDoc } from "./socketio.js";
+import { decodeWidenedUtf8 } from "./ot.js";
 
 export class CdpCapture extends EventEmitter {
   constructor() {
@@ -37,7 +38,10 @@ export class CdpCapture extends EventEmitter {
     if (f.type === "event") {
       if (f.name === "joinProjectResponse" || f.name === "joinProject") {
         const project = f.args && f.args[0] && (f.args[0].project || f.args[0]);
-        if (project) this.emit("project", project);
+        if (project) {
+          this.lastProject = project; // late listeners (captureProjectTree) still get it
+          this.emit("project", project);
+        }
       }
       if (f.name === "applyOtUpdate") {
         const ot = decodeApplyOtUpdate(f.args);
@@ -106,12 +110,7 @@ export class CdpCapture extends EventEmitter {
  * anything whose re-decode doesn't round-trip (U+FFFD would mean we guessed
  * wrong — keep the original rather than corrupt it).
  */
-function fixCdpPayload(p) {
-  if (typeof p !== "string" || !/[\x80-\xff]/.test(p)) return p;
-  for (let i = 0; i < p.length; i++) if (p.charCodeAt(i) > 0xff) return p;
-  const decoded = Buffer.from(p, "latin1").toString("utf8");
-  return decoded.includes("�") ? p : decoded;
-}
+const fixCdpPayload = decodeWidenedUtf8; // same widening, same round-trip guard (ot.js)
 
 export async function attachCapture(context, page, opts = {}) {
   const cap = new CdpCapture();

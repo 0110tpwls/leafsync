@@ -30,9 +30,15 @@ export function reviewStatus(base, local, overleaf) {
 export function renderReview(items, { stat = false } = {}) {
   const groups = { outgoing: [], incoming: [], conflict: [], differs: [] };
   let insync = 0;
+  const emptyBoth = [];
   for (const it of items) {
     const st = reviewStatus(it.base, it.local, it.overleaf);
-    if (st === "insync") { insync++; continue; }
+    if (st === "insync") {
+      insync++;
+      // "in sync" because BOTH are empty is how a blanked new doc hid on 11/17
+      if (it.local === "" && it.overleaf === "") emptyBoth.push(it.path);
+      continue;
+    }
     groups[st].push(it);
   }
 
@@ -61,6 +67,9 @@ export function renderReview(items, { stat = false } = {}) {
   section("CONFLICT — changed on both sides", "conflict", (it) => it.local, (it) => it.overleaf, "local", "overleaf");
   section("DIFFERS — no baseline yet (run pull once)", "differs", (it) => it.overleaf, (it) => it.local, "overleaf", "local");
 
+  if (emptyBoth.length) {
+    out.push("", `⚠ ${emptyBoth.length} doc(s) count as in sync only because they are EMPTY on both sides: ${emptyBoth.join(", ")}`);
+  }
   if (out.length === 1) out.push("", "everything is in sync.");
   return out.join("\n") + "\n";
 }

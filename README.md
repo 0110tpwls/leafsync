@@ -74,7 +74,7 @@ report for you.
 | Command | What it does |
 | --- | --- |
 | `link <project-url>` | One-time headful login; saves the session + records the project. |
-| `pull [--force]` | Mirror Overleaf → local **and** write the comment report. **Safe by default:** a baseline manifest 3-way reconciles like `git pull` — files you didn't touch fast-forward, your local edits are kept, and a both-sides change becomes a conflict (your copy stays; Overleaf's lands as `<file>.overleaf-incoming`). `--force` takes Overleaf's version wholesale. |
+| `pull [--force]` | Mirror Overleaf → local **and** write the comment report. **Safe by default:** a 3-way merge against the last-synced base, like `git pull` — files you didn't touch fast-forward, non-overlapping edits on both sides auto-merge, and an overlapping change becomes a conflict (your copy stays live; markers + Overleaf's copy go to `.overleaf/conflicts/`, listed in `CONFLICTS.md`; fix with `resolve`). `--force` takes Overleaf's version wholesale; `--dry-run` previews. |
 | `comments` | Refresh just the comment report (`.overleaf/COMMENTS.md` + `comments.json`). |
 | `watch [--push] [--background] [--interval N] [--headful]` | Live sync (loop-guarded). **Overleaf→local is on by default.** **local→Overleaf write-back is opt-in via `--push`** and still experimental. See **Sync modes**. |
 | `status` / `stop` | Background-daemon state / stop it. |
@@ -112,14 +112,16 @@ Overleaf, conflict UX, real-project soak, and more).
 | `config.json` | deployment URL, project id, mirror path |
 | `storageState.json` | your Overleaf session cookies — **secret**, `chmod 600` |
 | `comments.json` / `COMMENTS.md` | the reviewer-comment report |
-| `manifest.json` | baseline hashes for safe 3-way `pull` |
+| `comments.meta.json` | whether the last report was complete (`complete`, `incompleteFiles`) |
+| `manifest.json` / `base/` | the merge base: hashes + content as of the last sync |
+| `conflicts.json` / `CONFLICTS.md` / `conflicts/` | open conflicts, the marked-up files, and Overleaf's copies (`*.theirs`) for `resolve` |
 | `daemon.pid` / `daemon.log` | background `watch` daemon |
-| `<file>.overleaf-incoming` | Overleaf's copy of a file that conflicts with your local edits |
 
 ## Tests
 
 ```bash
-npm test        # 29 offline unit tests (protocol parsing, OT diff, reconcile, loop guards…)
+npm test        # offline unit tests: protocol parsing, OT diff, 3-way merge, reconcile,
+                # and the sync engine replaying each field race against a fake Overleaf
 ```
 
 The offline tests need no Overleaf account and no Chromium.

@@ -10,7 +10,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
-import { isAlive } from "./daemon.js";
+import { terminate } from "./daemon.js";
 
 /**
  * PURE: given a process command line, decide whether it's a leafsync `watch`
@@ -81,35 +81,16 @@ export async function discoverDaemons() {
   return { supported: true, daemons };
 }
 
-function delay(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-async function waitForExit(pid, ms) {
-  const start = Date.now();
-  while (Date.now() - start < ms) {
-    if (!isAlive(pid)) return true;
-    await delay(100);
-  }
-  return !isAlive(pid);
-}
-
 /**
  * Gracefully stop a discovered daemon: SIGTERM (so it closes Chromium + releases
- * its lock), wait, then SIGKILL as a fallback. Clears the project's pid file if it
- * pointed at this pid. `daemon` MUST come from discoverDaemons() — callers should
- * never hand a raw pid here.
+ * its lock), WAIT for it, then SIGKILL its process group as a fallback (see
+ * daemon.js terminate). Clears the project's pid file if it pointed at this pid.
+ * `daemon` MUST come from discoverDaemons() — callers should never hand a raw
+ * pid here.
  */
 export async function killDaemon(daemon) {
   const { pid, projectRoot } = daemon;
-  let forced = false;
-  try { process.kill(pid, "SIGTERM"); } catch { /* already gone */ }
-  let gone = await waitForExit(pid, 3000);
-  if (!gone) {
-    forced = true;
-    try { process.kill(pid, "SIGKILL"); } catch { /* */ }
-    gone = await waitForExit(pid, 1500);
-  }
+  const { stopped: gone, forced } = await terminate(pid);
   // clear a now-stale pid file for that project
   try {
     const pf = path.join(projectRoot, ".overleaf", "daemon.pid");

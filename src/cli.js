@@ -10,7 +10,7 @@ import { rm } from "node:fs/promises";
 import {
   parseProjectUrl, readConfig, writeConfig, ensureStateDir, stateDir, statePath,
 } from "./config.js";
-import { buildReport, writeReport } from "./comments.js";
+import { buildReport, writeReportSafe, readPrevReport } from "./comments.js";
 import {
   readDaemon, isAlive, spawnBackground, stopDaemon, clearLock,
 } from "./daemon.js";
@@ -72,6 +72,7 @@ function parseArgs(argv) {
     else if (a === "--verbose" || a === "-v") args.verbose = true;
     else if (a === "--interval") args.interval = Number(argv[++i]);
     else if (a === "--timeout") args.timeout = Number(argv[++i]);
+    else if (a === "--max-time") args.maxTime = Number(argv[++i]);
     else if (a === "--project-root") args.projectRoot = argv[++i];
     else if (a === "--mirror") args.mirror = argv[++i];
     else if (a === "-h" || a === "--help") args.help = true;
@@ -111,7 +112,9 @@ async function capturePull({ root, cfg, mirrorDir, headless, writeFiles, args = 
   const { injectedHook } = await import("./inject.js");
   const { appendFile } = await import("node:fs/promises");
 
-  const log = args.verbose || args.debugFrames ? (m) => process.stderr.write(`[pull] ${m}\n`) : () => {};
+  const { step, onAbort } = await import("./progress.js");
+  const loud = args.verbose || args.debugFrames;
+  const log = (m) => { step(m); if (loud) process.stderr.write(`[pull] ${m}\n`); };
   const framesLog = statePath(root, "frames.log");
   // onRaw dumps every WS frame (truncated) for protocol diagnosis.
   const onRaw = args.debugFrames
@@ -121,10 +124,12 @@ async function capturePull({ root, cfg, mirrorDir, headless, writeFiles, args = 
       }
     : undefined;
 
+  log("opening the project…");
   const { browser, context, page } = await openProject(root, cfg, { headless });
+  onAbort(() => browser.close());
   try {
-    // Install the socket hook (lets us SEND joinDoc) BEFORE reloading, and
-    // attach CDP for the project-tree frame. Then reload so both see the
+    // Install the socket hook (lets us SEND joinDoc) and attach CDP for the
+    // project-tree frame BEFORE pullProject reloads the page, so both see the
     // connect handshake. Attaching after the initial navigation misses it.
     await page.addInitScript(injectedHook);
     const cap = await attachCapture(context, page, { onRaw });
@@ -134,31 +139,56 @@ async function capturePull({ root, cfg, mirrorDir, headless, writeFiles, args = 
     const capRanges = new Map();
     cap.on("joinDoc", (jd) => { if (jd && jd.docId) capRanges.set(jd.docId, jd); });
     if (args.debugFrames) log(`dumping raw WS frames to ${framesLog}`);
-    log("reloading page to capture the WebSocket handshake…");
-    await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
-    const { docs, sync } = await pullProject({
-      page, cap, deployment: cfg.deployment, projectId: cfg.projectId,
-      mirrorDir, stateDir: stateDir(root), force: args.force, log, dryRun: !!args.dryRun, noZip: !!args.noZip,
-    });
+    let docs, sync = null;
+    if (writeFiles) {
+      ({ docs, sync } = await pullProject({
+        page, cap, deployment: cfg.deployment, projectId: cfg.projectId,
+        mirrorDir, stateDir: stateDir(root), force: args.force, log, dryRun: !!args.dryRun, noZip: !!args.noZip,
+      }));
+    } else {
+      // `comments` must not touch your files (it used to run a full pull — ZIP +
+      // reconcile + auto-merges). Read the tree and the docs over the socket only.
+      const { captureProjectTree, processProjectStructure } = await import("./mirror.js");
+      const { loadIgnore } = await import("./ignore.js");
+      log("loading project (joinProjectResponse)…");
+      const project = await captureProjectTree(page, cap, { log });
+      const isIgnored = await loadIgnore(mirrorDir);
+      docs = processProjectStructure(project).docs
+        .filter((d) => !isIgnored(d.path))
+        .map((d) => ({ docId: d.docId, path: d.path, text: undefined, ranges: undefined }));
+    }
 
     // Comment ranges: send joinDoc per doc over the app's socket (classic
     // encodeRanges). Join ALL docs ourselves — the app's historyOT join returns
     // empty ranges. Dump per-doc ranges for diagnosis.
-    const rmap = await collectDocRanges(page, docs, { log, skip: new Map(), debug: args.debugFrames ? statePath(root, "ranges-debug.json") : null });
+    log(`fetching comment ranges for ${docs.length} doc(s)…`);
+    const rmap = await collectDocRanges(page, docs, {
+      log, skip: new Map(), timeout: (args.timeout > 0 ? args.timeout : 8) * 1000,
+      debug: args.debugFrames ? statePath(root, "ranges-debug.json") : null,
+    });
     const stats = await page.evaluate(() => (window.__olsyncStats ? window.__olsyncStats() : null)).catch(() => null);
     if (stats) log(`socket hook: hooked=${stats.hooked} sent=${stats.sent} acks=${stats.acks} ready=${stats.ready}`);
 
     // Merge ranges (app-captured root doc wins where it has content) + dump a
     // real sample so the live ranges shape is visible if comments still miss.
     const { writeFile } = await import("node:fs/promises");
+    const { docText } = await import("./ot.js");
     let dumped = false;
+    const incomplete = []; // docs with no ranges from either source -> carry their comments over
     for (const d of docs) {
       const fromApp = capRanges.get(d.docId);
       const fromInj = rmap.get(d.docId);
-      const chosen = fromApp && hasRanges(fromApp.ranges) ? fromApp : fromInj || fromApp;
+      const appHas = !!(fromApp && hasRanges(fromApp.ranges));
+      const chosen = appHas ? fromApp : fromInj || fromApp;
+      // Our join failed and the editor's own (historyOT) join carried no ranges:
+      // we don't actually know this doc's comments — carry them over rather than
+      // reporting zero (the editor always opens main.tex, so it hit the main doc).
+      if (!appHas && !fromInj) incomplete.push(d.path);
       if (chosen) {
         if (chosen.ranges) d.ranges = chosen.ranges;
-        if (Array.isArray(chosen.lines)) d.text = chosen.lines.join("\n");
+        // docText() decodes Overleaf's byte-widened UTF-8 — a raw join mojibakes
+        // every non-ASCII char and shifts comment line/quote mapping.
+        if (Array.isArray(chosen.lines)) d.text = docText(chosen.lines);
       }
       const r = d.ranges || {};
       const nc = Array.isArray(r.comments) ? r.comments.length : 0;
@@ -171,28 +201,31 @@ async function capturePull({ root, cfg, mirrorDir, headless, writeFiles, args = 
     }
     if (!dumped) log("no doc returned non-empty ranges — no anchored (unresolved) comments found");
 
-    // Threads (comment messages): best-effort via the project's threads endpoint.
-    const threads = await page
-      .evaluate(async ({ url }) => {
-        try {
-          const r = await fetch(url, { credentials: "include" });
-          return r.ok ? await r.json() : {};
-        } catch {
-          return {};
-        }
-      }, { url: `${cfg.deployment}/project/${cfg.projectId}/threads` })
-      .catch(() => ({}));
-    log(`threads endpoint returned ${Object.keys(threads || {}).length} thread(s)`);
+    // Threads (comment messages) via the project's threads endpoint; null = unreadable.
+    log("fetching comment threads…");
+    const { fetchThreads } = await import("./tree.js");
+    const threads = await fetchThreads(page, cfg.deployment, cfg.projectId);
+    log(threads ? `threads endpoint returned ${Object.keys(threads).length} thread(s)` : "threads endpoint could not be read");
     if (args.debugFrames) {
-      await (await import("node:fs/promises"))
-        .writeFile(statePath(root, "threads-raw.json"), JSON.stringify(threads, null, 2))
+      await writeFile(statePath(root, "threads-raw.json"), JSON.stringify(threads, null, 2))
         .then(() => log(`wrote raw threads to ${statePath(root, "threads-raw.json")}`))
         .catch(() => {});
     }
-    const report = buildReport(docs, threads);
+    // Never let a partial fetch overwrite known comments: files we couldn't read
+    // this run keep their previous entries (and a null threads read keeps the
+    // previous messages). comments.meta.json records whether it was complete.
+    let report;
     if (!args.dryRun) {
-      await writeReport(stateDir(root), report);
+      report = await writeReportSafe(stateDir(root), docs, threads, { incomplete });
       log(`report: ${report.entries.length} comment(s) written`);
+    } else {
+      report = buildReport(docs, threads, { prev: await readPrevReport(stateDir(root)), incomplete });
+    }
+    if (report.incomplete.length || !report.threadsOk) {
+      const parts = [];
+      if (report.incomplete.length) parts.push(`ranges for ${report.incomplete.length} doc(s) could not be fetched (${report.incomplete.slice(0, 4).join(", ")}${report.incomplete.length > 4 ? ", …" : ""}) — their comments were carried over`);
+      if (!report.threadsOk) parts.push("the threads endpoint was unreadable — previous messages kept");
+      process.stderr.write(`⚠ comment report incomplete: ${parts.join("; ")}. Re-run \`leafsync comments\` to retry.\n`);
     }
     report.sync = sync;
     return report;
@@ -245,13 +278,13 @@ async function cmdComments(root, args) {
 async function cmdWatch(root, args) {
   const cfg = await requireConfig(root);
   if (args.background) {
-    const pid = await spawnBackground(root, __filename, ["watch", ...rebuildWatchArgs(args)]);
+    // Always give the child an absolute --project-root: it's how `stop --ls` and
+    // `stop`'s stray sweep recognise which project a running watch belongs to.
+    const pid = await spawnBackground(root, __filename, ["watch", ...rebuildWatchArgs({ ...args, projectRoot: root })]);
     console.log(`watch daemon started (pid ${pid}). Logs: ${statePath(root, "daemon.log")}. Stop with: leafsync stop`);
     return;
   }
-  // Foreground live loop. Phase 2 (OL->local monitor) is wired; Phase 3
-  // (local->Overleaf write-back) computes ops + conflicts but does not submit
-  // yet — see writeback.submitOps. This keeps `watch` safe to run today.
+  // Foreground live loop (read-only unless --push).
   const { runForegroundWatch } = await import("./run-watch.js");
   await runForegroundWatch({ root, cfg, args });
 }
@@ -305,9 +338,16 @@ async function lastLogLine(p) {
 async function cmdStop(root, args) {
   if (args.ls) return listDaemons();
   if (args.rm) return removeDaemons(args._.slice(1)); // selectors are positional after "stop"
-  // default: stop the background daemon for this project root
+  // default: stop every watch driving this project root, and wait until it's gone
   const r = await stopDaemon(root);
-  console.log(r.stopped ? `stopped daemon (pid ${r.pid}).` : `nothing to stop: ${r.reason}.`);
+  if (!r.results || !r.results.length) return console.log(`nothing to stop: ${r.reason}.`);
+  for (const x of r.results) {
+    const what = x.stray ? "stray watch (no pid file)" : "daemon";
+    console.log(x.stopped
+      ? `stopped ${what} pid ${x.pid}${x.forced ? " (forced after it ignored SIGTERM)" : ""} — exited in ${(x.waitedMs / 1000).toFixed(1)}s`
+      : `could NOT stop ${what} pid ${x.pid} — kill it manually: kill -9 ${x.pid}`);
+  }
+  if (!r.stopped) process.exitCode = 1;
 }
 
 function printDaemon(d) {
@@ -371,19 +411,27 @@ async function cmdReview(root, args) {
   const { existsSync } = await import("node:fs");
 
   const onlyPath = args._[1]; // optional: review a single file
-  const log = args.verbose ? (m) => process.stderr.write(`[review] ${m}\n`) : () => {};
+  const { step, onAbort } = await import("./progress.js");
+  const log = (m) => { step(m); if (args.verbose) process.stderr.write(`[review] ${m}\n`); };
+  log("opening the project…");
   const { browser, context, page } = await openProject(root, cfg, { headless: !args.headful });
+  onAbort(() => browser.close());
   try {
     await page.addInitScript(injectedHook);
     const cap = await attachCapture(context, page);
-    const treeP = new Promise((res, rej) => { const t = setTimeout(() => rej(new Error("project tree timeout")), 30000); cap.once("project", (v) => { clearTimeout(t); res(v); }); });
-    await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
-    const project = await treeP;
+    const { captureProjectTree } = await import("./mirror.js");
+    const project = await captureProjectTree(page, cap, { log });
     const isIgnored = await loadIgnore(mirrorDir);
     let { docs } = processProjectStructure(project);
     docs = docs.filter((d) => !isIgnored(d.path) && (!onlyPath || d.path === onlyPath));
-    const rmap = await collectDocRanges(page, docs, { log });
+    log(`reading ${docs.length} doc(s) from Overleaf…`);
+    const rmap = await collectDocRanges(page, docs, { log, timeout: (args.timeout > 0 ? args.timeout : 8) * 1000 });
     if (docs.length && rmap.size === 0) throw new Error("couldn't read Overleaf content (socket hook not active) — try again");
+    if (rmap.failed && rmap.failed.length) {
+      // say so: silently skipping them made "in sync" look more certain than it was
+      process.stderr.write(`⚠ could not read ${rmap.failed.length} doc(s) from Overleaf, so they are NOT compared: ${rmap.failed.slice(0, 6).join(", ")}${rmap.failed.length > 6 ? ", …" : ""}\n`);
+      process.exitCode = 1;
+    }
     const items = [];
     for (const d of docs) {
       const r = rmap.get(d.docId);
@@ -415,9 +463,12 @@ async function cmdResolve(root, args) {
 
   const choice = args.ours ? "ours" : args.theirs ? "theirs" : args.merged ? "merged" : null;
   if (choice) {
-    const { resolved, patch } = await resolveAll(sd, mirrorDir, choice);
+    const { resolved, patch, failed } = await resolveAll(sd, mirrorDir, choice);
     await applyPatch(patch);
-    return console.log(`resolved ${resolved.length} conflict(s) as ${choice}: ${resolved.join(", ")}`);
+    console.log(`resolved ${resolved.length} conflict(s) as ${choice}${resolved.length ? ": " + resolved.join(", ") : ""}`);
+    for (const f of failed) console.log(`  still open: ${f.path} — ${f.reason}`);
+    if (failed.length) process.exitCode = 1;
+    return;
   }
   if (!process.stdin.isTTY) {
     console.log(`${conflicts.length} unresolved conflict(s): ${conflicts.map((c) => c.path).join(", ")}`);
@@ -464,6 +515,13 @@ async function main() {
     return cmd ? 0 : 0;
   }
   const root = path.resolve(args.projectRoot || process.cwd());
+  // One-shot network commands get a heartbeat (prints the current step after 30s
+  // of silence) and a hard ceiling, so a stall is visible and bounded.
+  if (cmd === "pull" || cmd === "comments" || cmd === "review") {
+    const { startHeartbeat, startWatchdog } = await import("./progress.js");
+    startHeartbeat();
+    startWatchdog(args.maxTime > 0 ? args.maxTime : 900);
+  }
   switch (cmd) {
     case "link": return cmdLink(root, args._[1]);
     case "pull": return cmdPull(root, args);

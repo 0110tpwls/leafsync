@@ -60,6 +60,34 @@ export class EditEchoGuard {
 }
 
 /**
+ * Tree-event echo guard. Our own creates / uploads / deletes come back as
+ * reciveNewDoc / reciveNewFile / removeEntity broadcasts — often BEFORE the REST
+ * call that caused them has even returned, i.e. before we know the new entity's
+ * id. The content guards above never saw these, which is how the field bugs
+ * happened: the echo of our own new doc blanked the local file, and the delete
+ * half of Overleaf's "replace = delete + create" for a re-uploaded figure
+ * deleted the local figure. So: register the PATH before the call and the IDs as
+ * soon as they're known; anything matching is ours. Not single-use — a replace
+ * produces two events — entries simply expire.
+ */
+export class TreeEchoGuard {
+  constructor({ ttl = 20_000, now = () => Date.now() } = {}) {
+    this.ttl = ttl;
+    this.now = now;
+    this.paths = new Map(); // abs path -> expiry
+    this.ids = new Map(); // entity id -> expiry
+  }
+  expectPath(p) { if (p) this.paths.set(p, this.now() + this.ttl); }
+  expectId(id) { if (id) this.ids.set(id, this.now() + this.ttl); }
+  isOwnPath(p) { this._sweep(); return this.paths.has(p); }
+  isOwnId(id) { this._sweep(); return this.ids.has(id); }
+  _sweep() {
+    const t = this.now();
+    for (const m of [this.paths, this.ids]) for (const [k, exp] of m) if (exp < t) m.delete(k);
+  }
+}
+
+/**
  * Filesystem sync-id guard. Server-originated mirror writes carry a syncId;
  * when chokidar reports a change for a path with a known syncId, we ACK it
  * instead of pushing the change back to Overleaf.

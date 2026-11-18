@@ -18,6 +18,8 @@
 // shape so the same capture path works if the live site has upgraded; verify
 // against the real site during implementation (see plan "Open items").
 
+import { decodeRanges } from "./ot.js";
+
 /** Parse one raw Socket.IO frame string. Returns null if unrecognised. */
 export function parseFrame(raw) {
   if (typeof raw !== "string" || raw.length === 0) return null;
@@ -128,13 +130,16 @@ export function decodeJoinDoc(args) {
   return { lines, version: body[2], ranges: findRanges(body) };
 }
 
-/** Find the ranges object ({comments|changes}) anywhere after lines/version. */
+/**
+ * Find the ranges object ({comments|changes}) anywhere after lines/version, with
+ * its byte-widened texts decoded (see ot.js decodeRanges).
+ */
 export function findRanges(body) {
   if (!Array.isArray(body)) return null;
   for (let i = 2; i < body.length; i++) {
     const e = body[i];
     if (e && typeof e === "object" && !Array.isArray(e) && (Array.isArray(e.comments) || Array.isArray(e.changes))) {
-      return e;
+      return decodeRanges(e);
     }
   }
   return null;
