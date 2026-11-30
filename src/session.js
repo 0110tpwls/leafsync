@@ -29,15 +29,28 @@ async function pw() {
  */
 export async function login(projectRoot, deployment) {
   const { chromium } = await pw();
-  const browser = await chromium.launch({ headless: false });
+  // Use the real Chrome binary with the automation flag disabled so Google/SSO
+  // logins don't reject the window as "not secure". Falls back to the bundled
+  // Chromium if the Chrome channel isn't available on this machine.
+  let browser;
+  const stealthArgs = { headless: false, args: ["--disable-blink-features=AutomationControlled"] };
+  try {
+    browser = await chromium.launch({ channel: "chrome", ...stealthArgs });
+  } catch {
+    browser = await chromium.launch(stealthArgs);
+  }
   const context = await browser.newContext();
+  // Hide the residual webdriver signal SSO providers probe for.
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+  });
   const page = await context.newPage();
   await page.goto(`${deployment}/project`, { waitUntil: "domcontentloaded" });
 
   // Wait until we land on the authenticated dashboard (login redirects away
   // from /project until signed in). Generous timeout for human login.
   await page.waitForURL((u) => /\/project\/?$/.test(u.pathname), {
-    timeout: 5 * 60 * 1000,
+    timeout: 15 * 60 * 1000,
   });
 
   const state = await context.storageState();
